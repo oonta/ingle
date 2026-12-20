@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::to_bytes;
+use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
@@ -13,9 +13,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 use tokio::sync::Notify;
+use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::chat::{RejectedChat, accept_chat};
-use crate::complete::{CompleteError, Completion, Loaded, complete};
+use crate::complete::{CompleteError, Completion, Loaded, complete, complete_with};
 use crate::generate::Model;
 
 use crate::load::StartupError;
@@ -255,6 +258,26 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
     let stream = chat.stream;
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+    let id = format!("chatcmpl-{}", state.ids.fetch_add(1, Ordering::Relaxed));
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if stream {
+        return live_chat(
+            StreamHead {
+                id,
+                created,
+                model: state.model_name.clone(),
+            },
+            engine,
+            chat,
+            running,
+            cancelled,
+            cancel_on_drop,
+        )
+        .await;
+    }
     let scored = tokio::task::spawn_blocking(move || {
         let mut model = engine.model.lock().expect("model lock");
         let result = complete(&mut **model, &engine.loaded, &chat, &cancelled);
@@ -274,22 +297,169 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
             });
         }
     };
-    let id = format!("chatcmpl-{}", state.ids.fetch_add(1, Ordering::Relaxed));
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    if stream {
-        stream_response(&id, created, &state.model_name, &completion)
-    } else {
-        Json(completion_body(
-            &id,
-            created,
-            &state.model_name,
-            &completion,
-        ))
-        .into_response()
+    Json(completion_body(
+        &id,
+        created,
+        &state.model_name,
+        &completion,
+    ))
+    .into_response()
+}
+
+enum StreamMsg {
+    Piece(String),
+    End(Completion),
+    Fail(CompleteError),
+}
+
+struct StreamHead {
+    id: String,
+    created: u64,
+    model: String,
+}
+
+async fn live_chat(
+    head: StreamHead,
+    engine: Arc<Engine>,
+    chat: crate::chat::AcceptedChat,
+    running: Running,
+    cancelled: Arc<AtomicBool>,
+    cancel_on_drop: CancelOnDrop,
+) -> Response {
+    let (tx, mut rx) = mpsc::channel::<StreamMsg>(32);
+    let emit_cancel = Arc::clone(&cancelled);
+    let worker_cancel = Arc::clone(&cancelled);
+    tokio::task::spawn_blocking(move || {
+        let mut model = engine.model.lock().expect("model lock");
+        let result = complete_with(
+            &mut **model,
+            &engine.loaded,
+            &chat,
+            &worker_cancel,
+            |piece| send_stream(&tx, StreamMsg::Piece(piece.to_string()), &emit_cancel),
+        );
+        drop(running);
+        let message = match result {
+            Ok(completion) => StreamMsg::End(completion),
+            Err(error) => StreamMsg::Fail(error),
+        };
+        let _ = tx.blocking_send(message);
+    });
+    match rx.recv().await {
+        Some(StreamMsg::Piece(piece)) => {
+            live_stream_response(head, Some(piece), rx, cancelled, cancel_on_drop)
+        }
+        Some(StreamMsg::End(completion)) => {
+            cancel_on_drop.defuse();
+            stream_response(&head.id, head.created, &head.model, &completion)
+        }
+        Some(StreamMsg::Fail(error)) => {
+            cancel_on_drop.defuse();
+            completion_error(error)
+        }
+        None => {
+            cancel_on_drop.defuse();
+            rejected(RejectedChat {
+                status: 500,
+                message: "generation failed",
+                code: "internal",
+            })
+        }
     }
+}
+
+fn send_stream(tx: &mpsc::Sender<StreamMsg>, message: StreamMsg, cancelled: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut message = message;
+    loop {
+        match tx.try_send(message) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                cancelled.store(true, Ordering::Relaxed);
+                return false;
+            }
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                if std::time::Instant::now() >= deadline {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                message = returned;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+fn live_stream_response(
+    head: StreamHead,
+    first: Option<String>,
+    mut pieces: mpsc::Receiver<StreamMsg>,
+    cancelled: Arc<AtomicBool>,
+    cancel_on_drop: CancelOnDrop,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<String>(32);
+    tokio::spawn(async move {
+        let _cancel = cancel_on_drop;
+        let mut index = 0usize;
+        if let Some(piece) = first {
+            if tx
+                .send(sse_piece(
+                    &head.id,
+                    head.created,
+                    &head.model,
+                    index,
+                    &piece,
+                ))
+                .await
+                .is_err()
+            {
+                cancelled.store(true, Ordering::Relaxed);
+                return;
+            }
+            index += 1;
+        }
+        while let Some(message) = pieces.recv().await {
+            match message {
+                StreamMsg::Piece(piece) => {
+                    if tx
+                        .send(sse_piece(
+                            &head.id,
+                            head.created,
+                            &head.model,
+                            index,
+                            &piece,
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    index += 1;
+                }
+                StreamMsg::End(completion) => {
+                    let _ = tx
+                        .send(sse_end(
+                            &head.id,
+                            head.created,
+                            &head.model,
+                            &completion,
+                            index == 0,
+                        ))
+                        .await;
+                    let _ = tx.send("data: [DONE]\n\n".to_string()).await;
+                    return;
+                }
+                StreamMsg::Fail(_) => return,
+            }
+        }
+    });
+    let stream = ReceiverStream::new(rx).map(Ok::<String, std::convert::Infallible>);
+    (
+        [(CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -432,6 +602,46 @@ fn completion_body(id: &str, created: u64, model: &str, completion: &Completion)
         }],
         usage: usage_body(completion),
     }
+}
+
+fn sse_piece(id: &str, created: u64, model: &str, index: usize, piece: &str) -> String {
+    let mut body = String::from("data: ");
+    body.push_str(
+        &serde_json::to_string(&chunk(
+            id,
+            created,
+            model,
+            Delta {
+                role: (index == 0).then_some("assistant"),
+                content: Some(piece.to_string()),
+            },
+            None,
+            None,
+        ))
+        .expect("chunk"),
+    );
+    body.push_str("\n\n");
+    body
+}
+
+fn sse_end(id: &str, created: u64, model: &str, completion: &Completion, role: bool) -> String {
+    let mut body = String::from("data: ");
+    body.push_str(
+        &serde_json::to_string(&chunk(
+            id,
+            created,
+            model,
+            Delta {
+                role: role.then_some("assistant"),
+                content: None,
+            },
+            Some(completion.finish_reason),
+            Some(usage_body(completion)),
+        ))
+        .expect("chunk"),
+    );
+    body.push_str("\n\n");
+    body
 }
 
 fn stream_response(id: &str, created: u64, model: &str, completion: &Completion) -> Response {
@@ -884,11 +1094,14 @@ mod tests {
         rows: Vec<Vec<f32>>,
         cursor: usize,
         hold: Option<Hold>,
+        hold_from: usize,
     }
 
     impl Model for Script {
         fn forward(&mut self, batch: &[TokenRow]) -> Result<Vec<Vec<f32>>, ModelError> {
-            if let Some(hold) = &self.hold {
+            if let Some(hold) = &self.hold
+                && self.cursor >= self.hold_from
+            {
                 hold.entered.store(true, Ordering::Relaxed);
                 while !hold.release.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(1));
@@ -986,6 +1199,7 @@ mod tests {
                 rows: yo_rows(),
                 cursor: 0,
                 hold: None,
+                hold_from: 0,
             },
         );
         let response = app
@@ -1018,6 +1232,7 @@ mod tests {
                 rows: yo_rows(),
                 cursor: 0,
                 hold: None,
+                hold_from: 0,
             },
         );
         let response = app
@@ -1045,6 +1260,7 @@ mod tests {
                 rows: yo_rows(),
                 cursor: 0,
                 hold: None,
+                hold_from: 0,
             },
         );
         let response = app
@@ -1072,6 +1288,7 @@ mod tests {
                 rows: yo_rows(),
                 cursor: 0,
                 hold: None,
+                hold_from: 0,
             },
         );
         let missing = app
@@ -1118,6 +1335,7 @@ mod tests {
                 rows: yo_rows(),
                 cursor: 0,
                 hold: None,
+                hold_from: 0,
             },
         );
         let request = Request::builder()
@@ -1148,6 +1366,7 @@ mod tests {
                 rows: yo_rows(),
                 cursor: 0,
                 hold: Some(hold.clone()),
+                hold_from: 0,
             },
         );
         let first = app.clone();
@@ -1199,6 +1418,7 @@ mod tests {
                 rows: yo_rows(),
                 cursor: 0,
                 hold: Some(hold.clone()),
+                hold_from: 0,
             },
         );
         let first = app.clone();
@@ -1224,5 +1444,62 @@ mod tests {
         assert_eq!(health.status(), 200);
         hold.release.store(true, Ordering::Relaxed);
         let _ = running.await;
+    }
+
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_yields_the_first_piece_before_the_next_forward() {
+        let hold = hold_pair();
+        let _release = ReleaseOnDrop(Arc::clone(&hold.release));
+        let app = scored(
+            64,
+            64,
+            None,
+            1024 * 1024,
+            Script {
+                rows: yo_rows(),
+                cursor: 0,
+                hold: Some(hold.clone()),
+                hold_from: 1,
+            },
+        );
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.oneshot(chat_request(
+                r#"{"model":"tiny","messages":[{"role":"user","content":"hi"}],"temperature":0,"stream":true}"#,
+            )),
+        )
+        .await
+        .expect("the stream stayed closed while the next forward was held")
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        wait_until_entered(&hold).await;
+        let mut body = response.into_body();
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !String::from_utf8_lossy(&seen).contains("yo") {
+            assert!(Instant::now() < deadline, "the first piece stayed buffered");
+            let frame = tokio::time::timeout(Duration::from_millis(200), body.frame())
+                .await
+                .expect("the first piece stayed buffered")
+                .expect("stream ended before the first piece")
+                .unwrap();
+            if let Some(data) = frame.data_ref() {
+                seen.extend_from_slice(data);
+            }
+        }
+        assert!(!hold.release.load(Ordering::Relaxed));
+        hold.release.store(true, Ordering::Relaxed);
+        let rest = body.collect().await.unwrap().to_bytes();
+        seen.extend_from_slice(&rest);
+        let text = String::from_utf8(seen).unwrap();
+        assert!(text.contains("data: [DONE]\n\n"));
     }
 }

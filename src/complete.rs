@@ -89,17 +89,38 @@ pub fn complete<M: Model + ?Sized>(
     chat: &AcceptedChat,
     cancelled: &AtomicBool,
 ) -> Result<Completion, CompleteError> {
-    let prepared = prepare(loaded, chat)?;
-    score(model, loaded, chat, &prepared, cancelled)
+    complete_with(model, loaded, chat, cancelled, |_| true)
 }
 
-fn score<M: Model + ?Sized>(
+/// Score `chat` and hand each visible piece to `emit` before the next forward.
+/// `emit` returns false when the client is gone.
+pub(crate) fn complete_with<M, F>(
+    model: &mut M,
+    loaded: &Loaded,
+    chat: &AcceptedChat,
+    cancelled: &AtomicBool,
+    emit: F,
+) -> Result<Completion, CompleteError>
+where
+    M: Model + ?Sized,
+    F: FnMut(&str) -> bool,
+{
+    let prepared = prepare(loaded, chat)?;
+    score(model, loaded, chat, &prepared, cancelled, emit)
+}
+
+fn score<M, F>(
     model: &mut M,
     loaded: &Loaded,
     chat: &AcceptedChat,
     prepared: &Prepared,
     cancelled: &AtomicBool,
-) -> Result<Completion, CompleteError> {
+    mut emit: F,
+) -> Result<Completion, CompleteError>
+where
+    M: Model + ?Sized,
+    F: FnMut(&str) -> bool,
+{
     let prompt_ids = &prepared.ids;
     let prompt_tokens = prepared.prompt_tokens;
     let room = loaded.working_context - prompt_tokens;
@@ -125,23 +146,23 @@ fn score<M: Model + ?Sized>(
             return Err(CompleteError::Cancelled);
         }
         if generated.len() as u32 == max_new {
-            push_piece(&mut pieces, hold.flush());
+            emit_piece(&mut pieces, hold.flush(), &mut emit)?;
             return Ok(done(pieces, "length", prompt_tokens, generated.len()));
         }
         let id = choose(chat, &logits, &generated, &mut rng)?;
         if id == loaded.eos_id {
-            push_piece(&mut pieces, hold.flush());
+            emit_piece(&mut pieces, hold.flush(), &mut emit)?;
             return Ok(done(pieces, "stop", prompt_tokens, generated.len()));
         }
         let delta = token_delta(&loaded.vocab, &generated, id)?;
         generated.push(id);
         let (visible, stopped) = hold.push(&delta, &chat.stop);
-        push_piece(&mut pieces, visible);
+        emit_piece(&mut pieces, visible, &mut emit)?;
         if stopped {
             return Ok(done(pieces, "stop", prompt_tokens, generated.len()));
         }
         if generated.len() as u32 == max_new {
-            push_piece(&mut pieces, hold.flush());
+            emit_piece(&mut pieces, hold.flush(), &mut emit)?;
             return Ok(done(pieces, "length", prompt_tokens, generated.len()));
         }
         logits = last_row(model.forward(&[row(id, position)?]))?;
@@ -204,10 +225,19 @@ fn done(
     }
 }
 
-fn push_piece(pieces: &mut Vec<String>, piece: String) {
-    if !piece.is_empty() {
-        pieces.push(piece);
+fn emit_piece(
+    pieces: &mut Vec<String>,
+    piece: String,
+    emit: &mut impl FnMut(&str) -> bool,
+) -> Result<(), CompleteError> {
+    if piece.is_empty() {
+        return Ok(());
     }
+    if !emit(&piece) {
+        return Err(CompleteError::Cancelled);
+    }
+    pieces.push(piece);
+    Ok(())
 }
 
 fn rows(ids: &[u32]) -> Result<Vec<TokenRow>, CompleteError> {
