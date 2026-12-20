@@ -22,6 +22,18 @@ pub enum PoolRequest {
     Explicit(u32),
 }
 
+/// Parse `--kv-pool-mb`. `auto` skips detection later. Any other value must be an integer.
+pub fn parse_kv_pool_mb(value: &str) -> Result<PoolRequest, StartupError> {
+    if value == "auto" {
+        Ok(PoolRequest::Auto)
+    } else {
+        value
+            .parse()
+            .map(PoolRequest::Explicit)
+            .map_err(|_| StartupError::KvPoolMb)
+    }
+}
+
 /// On x86_64, missing AVX2 is a startup error. Other arches do not require it.
 pub fn require_avx2(arch: CpuArch, has_avx2: bool) -> Result<(), StartupError> {
     if arch == CpuArch::X86_64 && !has_avx2 {

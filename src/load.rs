@@ -39,6 +39,9 @@ pub enum StartupError {
     KvPoolTooSmall,
     KvPoolEmpty,
     KvPoolAlloc,
+    KvPoolMb,
+    MaxSeqs,
+    PrefillChunk,
     PortInUse { port: u16 },
     Bind { address: String },
 }
@@ -78,6 +81,14 @@ impl std::fmt::Display for StartupError {
             Self::KvPoolTooSmall => write!(f, "the KV pool must be at least 64 MiB"),
             Self::KvPoolEmpty => write!(f, "the KV pool holds no blocks"),
             Self::KvPoolAlloc => write!(f, "failed to allocate the KV pool"),
+            Self::KvPoolMb => write!(f, "the KV pool must be auto or an integer"),
+            Self::MaxSeqs => write!(f, "max-seqs must be from 1 through 64"),
+            Self::PrefillChunk => {
+                write!(
+                    f,
+                    "prefill-chunk must be at least 16 and at most max-batch-tokens"
+                )
+            }
             Self::PortInUse { port } => write!(f, "the port {port} is in use"),
             Self::Bind { address } => write!(f, "failed to bind {address}"),
         }

@@ -232,6 +232,18 @@ impl<M: BatchModel> Scheduler<M> {
         self.pool.free_count()
     }
 
+    pub fn pool_blocks(&self) -> usize {
+        self.pool.block_count()
+    }
+
+    pub fn waiting_len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub fn active_len(&self) -> usize {
+        self.active_count()
+    }
+
     pub fn preemptions(&self) -> u64 {
         self.preemptions
     }
@@ -537,6 +549,25 @@ impl<M: BatchModel> Scheduler<M> {
     }
 }
 
+fn sample<M: BatchModel>(metrics: &crate::metrics::Metrics, scheduler: &Scheduler<M>) {
+    use std::sync::atomic::Ordering;
+    metrics
+        .queue_waiting
+        .store(scheduler.waiting_len() as u64, Ordering::Relaxed);
+    metrics
+        .sequences_active
+        .store(scheduler.active_len() as u64, Ordering::Relaxed);
+    metrics
+        .kv_blocks
+        .store(scheduler.pool_blocks() as u64, Ordering::Relaxed);
+    metrics
+        .kv_blocks_free
+        .store(scheduler.free_blocks() as u64, Ordering::Relaxed);
+    metrics
+        .preemptions
+        .store(scheduler.preemptions(), Ordering::Relaxed);
+}
+
 fn token_delta(vocab: &[String], generated: &[u32], id: u32) -> String {
     if vocab.is_empty() {
         return String::new();
@@ -569,8 +600,10 @@ impl Hub {
         model: M,
         limits: Limits,
         vocab: Vec<String>,
+        metrics: std::sync::Arc<crate::metrics::Metrics>,
     ) -> Option<Self> {
         let mut scheduler = Scheduler::with_vocab(model, limits, vocab)?;
+        sample(&metrics, &scheduler);
         let (inbox, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
             loop {
@@ -592,6 +625,7 @@ impl Hub {
                 if !scheduler.idle() {
                     scheduler.tick();
                 }
+                sample(&metrics, &scheduler);
             }
         });
         Some(Self {

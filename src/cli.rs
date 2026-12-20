@@ -28,6 +28,11 @@ pub struct ServeCommand {
     pub max_body_bytes: usize,
     pub queue_capacity: usize,
     pub shutdown_timeout_ms: u64,
+    pub max_context: u32,
+    pub kv_pool_mb: String,
+    pub max_seqs: usize,
+    pub max_batch_tokens: usize,
+    pub prefill_chunk: usize,
 }
 
 /// Environment values that fill serve flags the command line omitted.
@@ -37,6 +42,11 @@ pub struct ServeEnv<'a> {
     pub max_body_bytes: Option<&'a str>,
     pub queue_capacity: Option<&'a str>,
     pub shutdown_timeout_ms: Option<&'a str>,
+    pub max_context: Option<&'a str>,
+    pub kv_pool_mb: Option<&'a str>,
+    pub max_seqs: Option<&'a str>,
+    pub max_batch_tokens: Option<&'a str>,
+    pub prefill_chunk: Option<&'a str>,
 }
 
 /// Where the prompt text comes from.
@@ -101,6 +111,21 @@ enum CliCommand {
         /// Milliseconds to drain the current request after Ctrl+C.
         #[arg(long, default_value_t = 10_000)]
         shutdown_timeout_ms: u64,
+        /// Working context cap.
+        #[arg(long, default_value_t = 4096)]
+        max_context: u32,
+        /// KV budget in MiB, or `auto`.
+        #[arg(long, default_value = "auto")]
+        kv_pool_mb: String,
+        /// Active sequences.
+        #[arg(long, default_value_t = 8)]
+        max_seqs: usize,
+        /// Token budget of one tick.
+        #[arg(long, default_value_t = 256)]
+        max_batch_tokens: usize,
+        /// Prefill chunk.
+        #[arg(long, default_value_t = 128)]
+        prefill_chunk: usize,
     },
 }
 
@@ -144,6 +169,11 @@ where
             max_body_bytes,
             queue_capacity,
             shutdown_timeout_ms,
+            max_context,
+            kv_pool_mb,
+            max_seqs,
+            max_batch_tokens,
+            prefill_chunk,
         } => {
             let model = resolve_model(model, infer_model)?;
             Ok(Command::Serve(ServeCommand {
@@ -154,6 +184,11 @@ where
                 max_body_bytes,
                 queue_capacity,
                 shutdown_timeout_ms,
+                max_context,
+                kv_pool_mb,
+                max_seqs,
+                max_batch_tokens,
+                prefill_chunk,
             }))
         }
     }
@@ -201,6 +236,31 @@ pub fn apply_serve_env(
     if !flag_set(args, "--shutdown-timeout-ms") {
         if let Some(value) = nonempty(env.shutdown_timeout_ms) {
             command.shutdown_timeout_ms = parse_env(value, "INFER_SHUTDOWN_TIMEOUT_MS")?;
+        }
+    }
+    if !flag_set(args, "--max-context") {
+        if let Some(value) = nonempty(env.max_context) {
+            command.max_context = parse_env(value, "INFER_MAX_CONTEXT")?;
+        }
+    }
+    if !flag_set(args, "--kv-pool-mb") {
+        if let Some(value) = nonempty(env.kv_pool_mb) {
+            command.kv_pool_mb = value.to_string();
+        }
+    }
+    if !flag_set(args, "--max-seqs") {
+        if let Some(value) = nonempty(env.max_seqs) {
+            command.max_seqs = parse_env(value, "INFER_MAX_SEQS")?;
+        }
+    }
+    if !flag_set(args, "--max-batch-tokens") {
+        if let Some(value) = nonempty(env.max_batch_tokens) {
+            command.max_batch_tokens = parse_env(value, "INFER_MAX_BATCH_TOKENS")?;
+        }
+    }
+    if !flag_set(args, "--prefill-chunk") {
+        if let Some(value) = nonempty(env.prefill_chunk) {
+            command.prefill_chunk = parse_env(value, "INFER_PREFILL_CHUNK")?;
         }
     }
     Ok(())
@@ -374,6 +434,16 @@ mod tests {
     }
 
     #[test]
+    fn serve_defaults_include_the_scheduler_limits() {
+        let command = serve(["ingle", "serve", "--model", "m.gguf"], None);
+        assert_eq!(command.max_context, 4096);
+        assert_eq!(command.kv_pool_mb, "auto");
+        assert_eq!(command.max_seqs, 8);
+        assert_eq!(command.max_batch_tokens, 256);
+        assert_eq!(command.prefill_chunk, 128);
+    }
+
+    #[test]
     fn serve_defaults_to_loopback_8080() {
         let command = serve(["ingle", "serve", "--model", "m.gguf"], None);
         assert_eq!(
@@ -386,6 +456,11 @@ mod tests {
                 max_body_bytes: 1_048_576,
                 queue_capacity: 64,
                 shutdown_timeout_ms: 10_000,
+                max_context: 4096,
+                kv_pool_mb: "auto".to_string(),
+                max_seqs: 8,
+                max_batch_tokens: 256,
+                prefill_chunk: 128,
             }
         );
     }
@@ -420,6 +495,7 @@ mod tests {
                 max_body_bytes: Some("32"),
                 queue_capacity: Some("2"),
                 shutdown_timeout_ms: Some("50"),
+                ..ServeEnv::default()
             },
         )
         .unwrap();
@@ -499,6 +575,75 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.message.contains("INFER_QUEUE_CAPACITY"));
+    }
+
+    #[test]
+    fn scheduler_flags_replace_the_defaults() {
+        let command = serve(
+            [
+                "ingle",
+                "serve",
+                "--model",
+                "m.gguf",
+                "--max-context",
+                "2048",
+                "--kv-pool-mb",
+                "512",
+                "--max-seqs",
+                "4",
+                "--max-batch-tokens",
+                "64",
+                "--prefill-chunk",
+                "32",
+            ],
+            None,
+        );
+        assert_eq!(command.max_context, 2048);
+        assert_eq!(command.kv_pool_mb, "512");
+        assert_eq!(command.max_seqs, 4);
+        assert_eq!(command.max_batch_tokens, 64);
+        assert_eq!(command.prefill_chunk, 32);
+    }
+
+    #[test]
+    fn scheduler_environment_fills_an_omitted_flag() {
+        let mut command = serve(["ingle", "serve", "--model", "m.gguf"], None);
+        apply_serve_env(
+            &mut command,
+            &["ingle", "serve", "--model", "m.gguf"],
+            ServeEnv {
+                max_context: Some("1024"),
+                kv_pool_mb: Some("256"),
+                max_seqs: Some("2"),
+                max_batch_tokens: Some("32"),
+                prefill_chunk: Some("16"),
+                ..ServeEnv::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(command.max_context, 1024);
+        assert_eq!(command.kv_pool_mb, "256");
+        assert_eq!(command.max_seqs, 2);
+        assert_eq!(command.max_batch_tokens, 32);
+        assert_eq!(command.prefill_chunk, 16);
+    }
+
+    #[test]
+    fn a_scheduler_flag_wins_over_the_environment() {
+        let mut command = serve(
+            ["ingle", "serve", "--model", "m.gguf", "--max-seqs", "3"],
+            None,
+        );
+        apply_serve_env(
+            &mut command,
+            &["ingle", "serve", "--model", "m.gguf", "--max-seqs", "3"],
+            ServeEnv {
+                max_seqs: Some("9"),
+                ..ServeEnv::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(command.max_seqs, 3);
     }
 
     #[test]

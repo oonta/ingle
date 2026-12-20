@@ -9,7 +9,8 @@ use crate::llama::load_llama;
 use crate::load::{ModelCard, StartupError};
 use crate::paged::{PagedLlama, load_paged};
 use crate::platform::{
-    PoolRequest, detect_ram_mb, require_host_simd, resolve_kv_pool, startup_line, target_triple,
+    PoolRequest, detect_ram_mb, parse_kv_pool_mb, require_host_simd, resolve_kv_pool, startup_line,
+    target_triple,
 };
 
 /// Working context when `generate` is not given `--max-context`.
@@ -67,9 +68,11 @@ pub struct Listening {
 /// Check the CPU, log the pool, load the GGUF file, then bind `command`.
 pub fn open_serve(command: &ServeCommand) -> Result<Listening, RunError> {
     require_host_simd().map_err(RunError::Startup)?;
-    let pool = resolve_kv_pool(PoolRequest::Auto, detect_ram_mb()).map_err(RunError::Startup)?;
+    check_serve_limits(command).map_err(RunError::Startup)?;
+    let request = parse_kv_pool_mb(&command.kv_pool_mb).map_err(RunError::Startup)?;
+    let pool = resolve_kv_pool(request, detect_ram_mb()).map_err(RunError::Startup)?;
     tracing::info!("{}", startup_line(target_triple(), &pool));
-    let card = crate::load::inspect_gguf(&command.model, DEFAULT_MAX_CONTEXT)
+    let card = crate::load::inspect_gguf(&command.model, command.max_context)
         .map_err(RunError::Startup)?;
     let pool_bytes = u64::from(pool.mb) * 1024 * 1024;
     let blocks = block_count(
@@ -80,7 +83,7 @@ pub fn open_serve(command: &ServeCommand) -> Result<Listening, RunError> {
     )
     .ok_or(RunError::Startup(StartupError::KvPoolEmpty))?;
     let (card, model) =
-        load_paged(&command.model, DEFAULT_MAX_CONTEXT, blocks).map_err(RunError::Startup)?;
+        load_paged(&command.model, command.max_context, blocks).map_err(RunError::Startup)?;
     let template = if card.chat_template.is_some() {
         "gguf"
     } else {
@@ -95,6 +98,16 @@ pub fn open_serve(command: &ServeCommand) -> Result<Listening, RunError> {
         pool_blocks: blocks,
         listener,
     })
+}
+
+fn check_serve_limits(command: &ServeCommand) -> Result<(), StartupError> {
+    if !(1..=64).contains(&command.max_seqs) {
+        return Err(StartupError::MaxSeqs);
+    }
+    if command.prefill_chunk < 16 || command.prefill_chunk > command.max_batch_tokens {
+        return Err(StartupError::PrefillChunk);
+    }
+    Ok(())
 }
 
 /// The prompt did not become printed text.
@@ -221,19 +234,79 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_missing_serve_model_is_reported_before_the_port_opens() {
-        let path = std::env::temp_dir().join("ingle-no-such-serve-model.gguf");
-        let _ = std::fs::remove_file(&path);
-        let error = match open_serve(&crate::cli::ServeCommand {
-            model: path.clone(),
+    fn serve_command(path: std::path::PathBuf) -> crate::cli::ServeCommand {
+        crate::cli::ServeCommand {
+            model: path,
             host: "192.0.2.1".to_string(),
             port: 9,
             api_key: None,
             max_body_bytes: 1_048_576,
             queue_capacity: 64,
             shutdown_timeout_ms: 10_000,
-        }) {
+            max_context: 4096,
+            kv_pool_mb: "auto".to_string(),
+            max_seqs: 8,
+            max_batch_tokens: 256,
+            prefill_chunk: 128,
+        }
+    }
+
+    #[test]
+    fn max_seqs_outside_the_range_is_a_startup_error() {
+        let mut command = serve_command(std::path::PathBuf::from("missing.gguf"));
+        command.max_seqs = 0;
+        let error = match open_serve(&command) {
+            Err(error) => error,
+            Ok(_) => panic!("expected max-seqs"),
+        };
+        match error {
+            RunError::Startup(StartupError::MaxSeqs) => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+        command.max_seqs = 65;
+        let error = match open_serve(&command) {
+            Err(error) => error,
+            Ok(_) => panic!("expected max-seqs"),
+        };
+        match error {
+            RunError::Startup(StartupError::MaxSeqs) => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_short_prefill_chunk_is_a_startup_error() {
+        let mut command = serve_command(std::path::PathBuf::from("missing.gguf"));
+        command.prefill_chunk = 15;
+        let error = match open_serve(&command) {
+            Err(error) => error,
+            Ok(_) => panic!("expected prefill-chunk"),
+        };
+        match error {
+            RunError::Startup(StartupError::PrefillChunk) => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_explicit_pool_below_64_is_a_startup_error() {
+        let mut command = serve_command(std::path::PathBuf::from("missing.gguf"));
+        command.kv_pool_mb = "63".to_string();
+        let error = match open_serve(&command) {
+            Err(error) => error,
+            Ok(_) => panic!("expected kv pool"),
+        };
+        match error {
+            RunError::Startup(StartupError::KvPoolTooSmall) => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_serve_model_is_reported_before_the_port_opens() {
+        let path = std::env::temp_dir().join("ingle-no-such-serve-model.gguf");
+        let _ = std::fs::remove_file(&path);
+        let error = match open_serve(&serve_command(path.clone())) {
             Err(error) => error,
             Ok(_) => panic!("expected a missing file"),
         };

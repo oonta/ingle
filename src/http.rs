@@ -2,7 +2,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -19,6 +19,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::chat::{RejectedChat, accept_chat};
 use crate::complete::{CompleteError, Completion, Loaded, prompt_ids};
+use crate::metrics::Metrics;
 use crate::scheduler::{BatchModel, Client, Event, Hub, Limits, Request as SchedRequest};
 
 use crate::load::StartupError;
@@ -30,6 +31,13 @@ struct HealthBody {
 
 async fn health() -> Json<HealthBody> {
     Json(HealthBody { status: "ok" })
+}
+
+async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "text/plain; version=0.0.4")],
+        state.metrics.render(),
+    )
 }
 
 /// Routes that exist only after the model has loaded.
@@ -45,11 +53,13 @@ struct AppState {
     max_body_bytes: usize,
     gate: Arc<Gate>,
     ids: Arc<AtomicU64>,
+    metrics: Arc<Metrics>,
 }
 
 struct Engine {
     loaded: Loaded,
     hub: Hub,
+    metrics: Arc<Metrics>,
 }
 
 struct Gate {
@@ -248,9 +258,14 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
         Ok(prepared) => prepared,
         Err(error) => return completion_error(error),
     };
+    let queued_at = Instant::now();
     let running = match state.gate.enter().await {
         Ok(running) => running,
         Err(()) => {
+            state
+                .metrics
+                .requests_rejected
+                .fetch_add(1, Ordering::Relaxed);
             return rejected(RejectedChat {
                 status: 503,
                 message: "the queue is full",
@@ -268,6 +283,10 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
     let max_new = chat.max_tokens.min(room);
     if max_new == 0 {
         drop(running);
+        state.metrics.finish("length", prompt_tokens, 0);
+        state
+            .metrics
+            .observe_ttft(queued_at.elapsed().as_secs_f64());
         return Json(completion_body(
             &id,
             created,
@@ -314,6 +333,7 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
                 id,
                 created,
                 model: state.model_name.clone(),
+                queued_at,
             },
             engine,
             client,
@@ -323,6 +343,7 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
         )
         .await;
     }
+    let metrics = Arc::clone(&state.metrics);
     let scored = tokio::task::spawn_blocking(move || {
         let _engine = engine;
         let result = collect_client(&client);
@@ -342,6 +363,12 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
             });
         }
     };
+    metrics.finish(
+        completion.finish_reason,
+        completion.prompt_tokens,
+        completion.completion_tokens,
+    );
+    metrics.observe_ttft(queued_at.elapsed().as_secs_f64());
     Json(completion_body(
         &id,
         created,
@@ -361,6 +388,7 @@ struct StreamHead {
     id: String,
     created: u64,
     model: String,
+    queued_at: Instant,
 }
 
 async fn live_chat(
@@ -371,15 +399,27 @@ async fn live_chat(
     cancelled: Arc<AtomicBool>,
     cancel_on_drop: CancelOnDrop,
 ) -> Response {
+    let queued_at = head.queued_at;
     let (tx, mut rx) = mpsc::channel::<StreamMsg>(32);
     let emit_cancel = Arc::clone(&cancelled);
+    let metrics = Arc::clone(&engine.metrics);
     tokio::task::spawn_blocking(move || {
         let _engine = engine;
         let mut pieces = Vec::new();
         let mut end = None;
+        let mut first_piece = None;
+        let mut last_piece = None;
         loop {
             match client.events.recv() {
                 Ok(Event::Piece(piece)) => {
+                    let now = Instant::now();
+                    if first_piece.is_none() {
+                        first_piece = Some(now);
+                        metrics.observe_ttft(queued_at.elapsed().as_secs_f64());
+                    } else if let Some(previous) = last_piece {
+                        metrics.observe_tpot(now.duration_since(previous).as_secs_f64());
+                    }
+                    last_piece = Some(now);
                     pieces.push(piece.clone());
                     if !send_stream(&tx, StreamMsg::Piece(piece), &emit_cancel) {
                         break;
@@ -391,6 +431,10 @@ async fn live_chat(
                     prompt_tokens,
                     completion_tokens,
                 }) => {
+                    if first_piece.is_none() {
+                        metrics.observe_ttft(queued_at.elapsed().as_secs_f64());
+                    }
+                    metrics.finish(reason, prompt_tokens, completion_tokens);
                     end = Some(Completion {
                         pieces,
                         finish_reason: reason,
@@ -407,6 +451,8 @@ async fn live_chat(
             let _ = tx.blocking_send(StreamMsg::End(completion));
         } else {
             emit_cancel.store(true, Ordering::Relaxed);
+            metrics.requests_cancel.fetch_add(1, Ordering::Relaxed);
+            metrics.disconnects.fetch_add(1, Ordering::Relaxed);
             let _ = tx.blocking_send(StreamMsg::Fail(CompleteError::Generate));
         }
     });
@@ -837,6 +883,7 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelList> {
 fn routes(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health).fallback(method_not_allowed))
+        .route("/metrics", get(metrics).fallback(method_not_allowed))
         .route("/v1/models", get(list_models).fallback(method_not_allowed))
         .route(
             "/v1/chat/completions",
@@ -850,23 +897,39 @@ pub fn serve_router(model_name: &str) -> Router {
     routes(named_state(model_name, None, None, 1024 * 1024, 64, 1))
 }
 
-/// Routes that score `model` for one client at a time.
+/// Limits that `serve` applies after the model has loaded.
+pub struct AttachLimits {
+    pub api_key: Option<String>,
+    pub max_body_bytes: usize,
+    pub queue_capacity: usize,
+    pub pool_blocks: usize,
+    pub max_seqs: usize,
+    pub max_batch_tokens: usize,
+    pub prefill_chunk: usize,
+}
+
+/// Routes that score `model` with the configured scheduler limits.
 pub fn serve_attached(
     model_name: &str,
     loaded: Loaded,
     model: Box<dyn BatchModel + Send>,
-    api_key: Option<String>,
-    max_body_bytes: usize,
-    queue_capacity: usize,
-    pool_blocks: usize,
+    limits: AttachLimits,
 ) -> Router {
     routes(named_state(
         model_name,
-        attach_engine(loaded, model, 1, pool_blocks).map(Arc::new),
-        api_key,
-        max_body_bytes,
-        queue_capacity,
-        1,
+        attach_engine(
+            loaded,
+            model,
+            limits.max_seqs,
+            limits.pool_blocks,
+            limits.max_batch_tokens,
+            limits.prefill_chunk,
+        )
+        .map(Arc::new),
+        limits.api_key,
+        limits.max_body_bytes,
+        limits.queue_capacity,
+        limits.max_seqs,
     ))
 }
 
@@ -875,19 +938,34 @@ fn attach_engine(
     model: Box<dyn BatchModel + Send>,
     max_seqs: usize,
     pool_blocks: usize,
+    max_batch_tokens: usize,
+    prefill_chunk: usize,
 ) -> Option<Engine> {
     let vocab = loaded.vocab.clone();
+    let metrics = Arc::new(Metrics::new());
     let hub = Hub::start(
         model,
         Limits {
             pool_blocks,
             max_seqs,
-            max_batch_tokens: 256,
-            prefill_chunk: 128,
+            max_batch_tokens,
+            prefill_chunk,
         },
         vocab,
+        Arc::clone(&metrics),
     )?;
-    Some(Engine { loaded, hub })
+    metrics.up.store(1, std::sync::atomic::Ordering::Relaxed);
+    metrics
+        .kv_blocks
+        .store(pool_blocks as u64, std::sync::atomic::Ordering::Relaxed);
+    metrics
+        .kv_blocks_free
+        .store(pool_blocks as u64, std::sync::atomic::Ordering::Relaxed);
+    Some(Engine {
+        loaded,
+        hub,
+        metrics,
+    })
 }
 
 fn named_state(
@@ -898,6 +976,10 @@ fn named_state(
     queue_capacity: usize,
     max_seqs: usize,
 ) -> AppState {
+    let metrics = engine
+        .as_ref()
+        .map(|engine| Arc::clone(&engine.metrics))
+        .unwrap_or_else(|| Arc::new(Metrics::new()));
     AppState {
         model_name: model_name.to_string(),
         engine,
@@ -905,6 +987,7 @@ fn named_state(
         max_body_bytes,
         gate: Arc::new(Gate::new(queue_capacity, max_seqs)),
         ids: Arc::new(AtomicU64::new(1)),
+        metrics,
     }
 }
 
@@ -934,8 +1017,8 @@ pub fn serve_addr(host: &str, port: u16) -> Result<SocketAddr, StartupError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Loaded, attach_engine, bind_listener, health_router, named_state, routes, serve_addr,
-        serve_router,
+        AttachLimits, Loaded, attach_engine, bind_listener, health_router, named_state, routes,
+        serve_addr, serve_attached, serve_router,
     };
     use crate::generate::ModelError;
     use crate::load::StartupError;
@@ -947,6 +1030,25 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use tower::util::ServiceExt;
+
+    #[tokio::test]
+    async fn get_metrics_returns_prometheus_text() {
+        let response = serve_router("tiny")
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("infer_up"));
+        assert!(text.contains("infer_queue_waiting"));
+        assert!(text.contains("infer_kv_blocks"));
+    }
 
     #[tokio::test]
     async fn get_health_is_ok() {
@@ -1286,6 +1388,8 @@ mod tests {
             Box::new(model),
             1,
             256,
+            256,
+            128,
         )
         .expect("engine");
         routes(named_state(
@@ -1298,6 +1402,13 @@ mod tests {
         ))
     }
 
+    fn metric_value(text: &str, name: &str) -> u64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name} ")))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    }
+
     fn chat_request(body: &str) -> Request<Body> {
         Request::builder()
             .method("POST")
@@ -1305,6 +1416,59 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn metrics_record_tokens_and_ttft_after_one_chat() {
+        let app = scored(
+            64,
+            64,
+            None,
+            1024 * 1024,
+            Script {
+                rows: yo_rows(),
+                cursor: 0,
+                hold: None,
+                hold_from: 0,
+            },
+        );
+        let chat = app
+            .clone()
+            .oneshot(chat_request(
+                r#"{"model":"tiny","messages":[{"role":"user","content":"hi"}],"temperature":0}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), 200);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let text = String::from_utf8(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains("infer_up 1"), "{text}");
+        assert!(
+            metric_value(&text, "infer_tokens_generated_total") > 0,
+            "{text}"
+        );
+        assert!(
+            metric_value(&text, "infer_ttft_seconds_count") > 0,
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1647,6 +1811,66 @@ mod tests {
         }
     }
 
+    struct HoldBySeq {
+        hold: Hold,
+    }
+
+    impl BatchModel for HoldBySeq {
+        fn forward(&mut self, batch: &[BatchRow]) -> Result<Vec<Vec<f32>>, ModelError> {
+            self.hold.entered.store(true, Ordering::Relaxed);
+            while !self.hold.release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            BySeq {
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+            .forward(batch)
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_attached_admits_a_second_chat_while_the_first_is_held() {
+        let hold = hold_pair();
+        let _release = ReleaseOnDrop(Arc::clone(&hold.release));
+        let app = serve_attached(
+            "tiny",
+            Loaded {
+                vocab: chat_vocab(),
+                eos_id: 7,
+                add_bos: false,
+                bos_id: 0,
+                working_context: 64,
+                template: None,
+            },
+            Box::new(HoldBySeq { hold: hold.clone() }),
+            AttachLimits {
+                api_key: None,
+                max_body_bytes: 1024 * 1024,
+                queue_capacity: 0,
+                pool_blocks: 256,
+                max_seqs: 8,
+                max_batch_tokens: 256,
+                prefill_chunk: 128,
+            },
+        );
+        let body =
+            r#"{"model":"tiny","messages":[{"role":"user","content":"hi"}],"temperature":0}"#;
+        let first = app.clone();
+        let running = tokio::spawn(async move { first.oneshot(chat_request(body)).await.unwrap() });
+        wait_until_entered(&hold).await;
+        let second = app.clone();
+        let waiting =
+            tokio::spawn(async move { second.oneshot(chat_request(body)).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the second chat was rejected while the first was held"
+        );
+        hold.release.store(true, Ordering::Relaxed);
+        assert_eq!(running.await.unwrap().status(), 200);
+        assert_eq!(waiting.await.unwrap().status(), 200);
+    }
+
     #[tokio::test]
     async fn two_chats_at_once_each_return_their_own_reply() {
         let model = BySeq {
@@ -1664,6 +1888,8 @@ mod tests {
             Box::new(model),
             8,
             256,
+            256,
+            128,
         )
         .expect("engine");
         let app = routes(named_state(

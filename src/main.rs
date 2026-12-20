@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ingle::cli::{Command, PromptInput, ServeEnv, apply_serve_env, parse_args};
 use ingle::complete::Loaded;
-use ingle::http::serve_attached;
+use ingle::http::{AttachLimits, serve_attached};
 use ingle::run::{ContinuationError, RunError, generate_from_command, open_serve};
 
 fn main() -> ExitCode {
@@ -52,6 +52,11 @@ fn serve(mut command: ingle::cli::ServeCommand, args: &[String]) -> ExitCode {
     let max_body_bytes = std::env::var("INFER_MAX_BODY_BYTES").ok();
     let queue_capacity = std::env::var("INFER_QUEUE_CAPACITY").ok();
     let shutdown_timeout_ms = std::env::var("INFER_SHUTDOWN_TIMEOUT_MS").ok();
+    let max_context = std::env::var("INFER_MAX_CONTEXT").ok();
+    let kv_pool_mb = std::env::var("INFER_KV_POOL_MB").ok();
+    let max_seqs = std::env::var("INFER_MAX_SEQS").ok();
+    let max_batch_tokens = std::env::var("INFER_MAX_BATCH_TOKENS").ok();
+    let prefill_chunk = std::env::var("INFER_PREFILL_CHUNK").ok();
     if let Err(error) = apply_serve_env(
         &mut command,
         args,
@@ -60,6 +65,11 @@ fn serve(mut command: ingle::cli::ServeCommand, args: &[String]) -> ExitCode {
             max_body_bytes: max_body_bytes.as_deref(),
             queue_capacity: queue_capacity.as_deref(),
             shutdown_timeout_ms: shutdown_timeout_ms.as_deref(),
+            max_context: max_context.as_deref(),
+            kv_pool_mb: kv_pool_mb.as_deref(),
+            max_seqs: max_seqs.as_deref(),
+            max_batch_tokens: max_batch_tokens.as_deref(),
+            prefill_chunk: prefill_chunk.as_deref(),
         },
     ) {
         eprint!("{}", error.message);
@@ -110,10 +120,15 @@ fn serve(mut command: ingle::cli::ServeCommand, args: &[String]) -> ExitCode {
         &model_name,
         loaded,
         Box::new(listening.model),
-        command.api_key.filter(|key| !key.is_empty()),
-        command.max_body_bytes,
-        command.queue_capacity,
-        listening.pool_blocks,
+        AttachLimits {
+            api_key: command.api_key.filter(|key| !key.is_empty()),
+            max_body_bytes: command.max_body_bytes,
+            queue_capacity: command.queue_capacity,
+            pool_blocks: listening.pool_blocks,
+            max_seqs: command.max_seqs,
+            max_batch_tokens: command.max_batch_tokens,
+            prefill_chunk: command.prefill_chunk,
+        },
     );
     let timeout = Duration::from_millis(command.shutdown_timeout_ms);
     tracing::info!("listening on {address}");
