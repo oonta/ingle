@@ -59,7 +59,17 @@ pub(crate) fn fits(loaded: &Loaded, chat: &AcceptedChat) -> Result<(), CompleteE
 fn prepare(loaded: &Loaded, chat: &AcceptedChat) -> Result<Prepared, CompleteError> {
     let prompt = match &loaded.template {
         Some(template) => {
-            render_template(template, &chat.messages).map_err(|_| CompleteError::Template)?
+            let bos = loaded
+                .vocab
+                .get(loaded.bos_id as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            let eos = loaded
+                .vocab
+                .get(loaded.eos_id as usize)
+                .ok_or(CompleteError::Template)?;
+            render_template(template, &chat.messages, bos, eos)
+                .map_err(|_| CompleteError::Template)?
         }
         None => chatml_prompt(&chat.messages),
     };

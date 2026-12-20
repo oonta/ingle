@@ -44,9 +44,12 @@ pub fn chatml_prompt(messages: &[(String, String)]) -> String {
 pub struct TemplateError;
 
 /// Render a Jinja chat template. `add_generation_prompt` is true.
+/// `bos_token` and `eos_token` are the vocabulary strings GGUF templates concatenate.
 pub fn render_template(
     template: &str,
     messages: &[(String, String)],
+    bos_token: &str,
+    eos_token: &str,
 ) -> Result<String, TemplateError> {
     let mut environment = Environment::new();
     environment
@@ -65,6 +68,8 @@ pub fn render_template(
             template.render(context! {
                 messages => messages,
                 add_generation_prompt => true,
+                bos_token => bos_token,
+                eos_token => eos_token,
             })
         })
         .map_err(|error| {
@@ -367,9 +372,20 @@ mod tests {
     #[test]
     fn a_template_renders_messages_and_a_broken_template_fails() {
         let messages = vec![("user".to_string(), "hi".to_string())];
-        let prompt = render_template("{{ messages[0].content }}", &messages).unwrap();
+        let prompt =
+            render_template("{{ messages[0].content }}", &messages, "<s>", "</s>").unwrap();
         assert_eq!(prompt, "hi");
-        assert!(render_template("{{ missing | no_such_filter }}", &messages).is_err());
+        assert!(
+            render_template("{{ missing | no_such_filter }}", &messages, "<s>", "</s>").is_err()
+        );
+    }
+
+    #[test]
+    fn a_fixture_template_appends_the_eos_token() {
+        let messages = vec![("user".to_string(), "hi".to_string())];
+        let template = "{% for message in messages %}{% if message['role'] == 'user' %}{{ '<|user|>\n' + message['content'] + eos_token }}{% endif %}{% if loop.last and add_generation_prompt %}{{ '<|assistant|>' }}{% endif %}{% endfor %}";
+        let prompt = render_template(template, &messages, "<s>", "</s>").unwrap();
+        assert_eq!(prompt, "<|user|>\nhi</s><|assistant|>");
     }
 
     #[test]
