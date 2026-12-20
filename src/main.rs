@@ -86,11 +86,24 @@ fn serve(mut command: ingle::cli::ServeCommand, args: &[String]) -> ExitCode {
         eprintln!("failed to bind {address}");
         return ExitCode::from(1);
     }
-    let listener = match tokio::net::TcpListener::from_std(listening.listener) {
-        Ok(listener) => listener,
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
         Err(_) => {
-            eprintln!("failed to bind {address}");
+            eprintln!("failed to start the runtime");
             return ExitCode::from(1);
+        }
+    };
+    let listener = {
+        let _guard = runtime.enter();
+        match tokio::net::TcpListener::from_std(listening.listener) {
+            Ok(listener) => listener,
+            Err(_) => {
+                eprintln!("failed to bind {address}");
+                return ExitCode::from(1);
+            }
         }
     };
     let app = serve_attached(
@@ -103,16 +116,6 @@ fn serve(mut command: ingle::cli::ServeCommand, args: &[String]) -> ExitCode {
     );
     let timeout = Duration::from_millis(command.shutdown_timeout_ms);
     tracing::info!("listening on {address}");
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(_) => {
-            eprintln!("failed to start the runtime");
-            return ExitCode::from(1);
-        }
-    };
     match runtime.block_on(async move {
         let notify = Arc::new(tokio::sync::Notify::new());
         let signal = Arc::clone(&notify);
