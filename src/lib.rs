@@ -7,6 +7,7 @@ pub mod http;
 pub mod kv;
 pub mod llama;
 pub mod load;
+pub mod paged;
 pub mod platform;
 pub mod run;
 pub mod sample;

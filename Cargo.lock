@@ -724,6 +724,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "candle-core",
+ "candle-nn",
  "candle-transformers",
  "clap",
  "http-body-util",

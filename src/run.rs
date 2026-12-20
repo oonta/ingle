@@ -4,8 +4,10 @@ use crate::cli::{Command, GenerateCommand, ServeCommand, UsageError, parse_args,
 use crate::encode::{DecodeError, EncodeError, decode_tokens, encode_prompt};
 use crate::generate::{GenerateError, Model, greedy_continue};
 use crate::http::{bind_listener, serve_addr};
-use crate::llama::{LlamaModel, load_llama};
+use crate::kv::block_count;
+use crate::llama::load_llama;
 use crate::load::{ModelCard, StartupError};
+use crate::paged::{PagedLlama, load_paged};
 use crate::platform::{
     PoolRequest, detect_ram_mb, require_host_simd, resolve_kv_pool, startup_line, target_triple,
 };
@@ -57,7 +59,8 @@ pub fn generate_from_command(command: GenerateCommand, stdin: &str) -> Result<St
 /// A loaded model and the socket that opened only after that load.
 pub struct Listening {
     pub card: ModelCard,
-    pub model: LlamaModel,
+    pub model: PagedLlama,
+    pub pool_blocks: usize,
     pub listener: std::net::TcpListener,
 }
 
@@ -66,8 +69,18 @@ pub fn open_serve(command: &ServeCommand) -> Result<Listening, RunError> {
     require_host_simd().map_err(RunError::Startup)?;
     let pool = resolve_kv_pool(PoolRequest::Auto, detect_ram_mb()).map_err(RunError::Startup)?;
     tracing::info!("{}", startup_line(target_triple(), &pool));
+    let card = crate::load::inspect_gguf(&command.model, DEFAULT_MAX_CONTEXT)
+        .map_err(RunError::Startup)?;
+    let pool_bytes = u64::from(pool.mb) * 1024 * 1024;
+    let blocks = block_count(
+        pool_bytes,
+        card.block_count,
+        card.head_count_kv,
+        card.head_dim,
+    )
+    .ok_or(RunError::Startup(StartupError::KvPoolEmpty))?;
     let (card, model) =
-        load_llama(&command.model, DEFAULT_MAX_CONTEXT).map_err(RunError::Startup)?;
+        load_paged(&command.model, DEFAULT_MAX_CONTEXT, blocks).map_err(RunError::Startup)?;
     let template = if card.chat_template.is_some() {
         "gguf"
     } else {
@@ -79,6 +92,7 @@ pub fn open_serve(command: &ServeCommand) -> Result<Listening, RunError> {
     Ok(Listening {
         card,
         model,
+        pool_blocks: blocks,
         listener,
     })
 }

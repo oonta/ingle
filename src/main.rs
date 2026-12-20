@@ -113,6 +113,7 @@ fn serve(mut command: ingle::cli::ServeCommand, args: &[String]) -> ExitCode {
         command.api_key.filter(|key| !key.is_empty()),
         command.max_body_bytes,
         command.queue_capacity,
+        listening.pool_blocks,
     );
     let timeout = Duration::from_millis(command.shutdown_timeout_ms);
     tracing::info!("listening on {address}");

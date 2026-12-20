@@ -37,6 +37,8 @@ pub enum StartupError {
     Read { path: PathBuf },
     MissingAvx2,
     KvPoolTooSmall,
+    KvPoolEmpty,
+    KvPoolAlloc,
     PortInUse { port: u16 },
     Bind { address: String },
 }
@@ -74,6 +76,8 @@ impl std::fmt::Display for StartupError {
             Self::Read { path } => write!(f, "failed to read {}", path.display()),
             Self::MissingAvx2 => write!(f, "the CPU lacks AVX2"),
             Self::KvPoolTooSmall => write!(f, "the KV pool must be at least 64 MiB"),
+            Self::KvPoolEmpty => write!(f, "the KV pool holds no blocks"),
+            Self::KvPoolAlloc => write!(f, "failed to allocate the KV pool"),
             Self::PortInUse { port } => write!(f, "the port {port} is in use"),
             Self::Bind { address } => write!(f, "failed to bind {address}"),
         }

@@ -858,10 +858,11 @@ pub fn serve_attached(
     api_key: Option<String>,
     max_body_bytes: usize,
     queue_capacity: usize,
+    pool_blocks: usize,
 ) -> Router {
     routes(named_state(
         model_name,
-        attach_engine(loaded, model, 1).map(Arc::new),
+        attach_engine(loaded, model, 1, pool_blocks).map(Arc::new),
         api_key,
         max_body_bytes,
         queue_capacity,
@@ -873,12 +874,13 @@ fn attach_engine(
     loaded: Loaded,
     model: Box<dyn BatchModel + Send>,
     max_seqs: usize,
+    pool_blocks: usize,
 ) -> Option<Engine> {
     let vocab = loaded.vocab.clone();
     let hub = Hub::start(
         model,
         Limits {
-            pool_blocks: 256,
+            pool_blocks,
             max_seqs,
             max_batch_tokens: 256,
             prefill_chunk: 128,
@@ -1283,6 +1285,7 @@ mod tests {
             },
             Box::new(model),
             1,
+            256,
         )
         .expect("engine");
         routes(named_state(
@@ -1660,6 +1663,7 @@ mod tests {
             },
             Box::new(model),
             8,
+            256,
         )
         .expect("engine");
         let app = routes(named_state(

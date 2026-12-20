@@ -21,6 +21,8 @@ pub struct BatchRow {
     pub token_id: u32,
     pub position: u32,
     pub slot: u32,
+    /// Physical slots for positions `0..=position`, in order.
+    pub history: Vec<u32>,
 }
 
 /// Scores a mixed batch and returns one logit row per input row.
@@ -137,9 +139,29 @@ impl Sequence {
     }
 
     fn slot(&self) -> u32 {
-        let block = self.block_table[self.filled_tokens / BLOCK_SIZE];
-        let offset = self.filled_tokens % BLOCK_SIZE;
+        self.slot_at(self.filled_tokens)
+    }
+
+    fn slot_at(&self, position: usize) -> u32 {
+        let block = self.block_table[position / BLOCK_SIZE];
+        let offset = position % BLOCK_SIZE;
         (block.index() * BLOCK_SIZE + offset) as u32
+    }
+
+    fn history(&self) -> Vec<u32> {
+        (0..=self.filled_tokens)
+            .map(|position| self.slot_at(position))
+            .collect()
+    }
+
+    fn row(&self) -> BatchRow {
+        BatchRow {
+            seq: self.id,
+            token_id: self.token_at(self.filled_tokens),
+            position: self.filled_tokens as u32,
+            slot: self.slot(),
+            history: self.history(),
+        }
     }
 }
 
@@ -308,12 +330,7 @@ impl<M: BatchModel> Scheduler<M> {
                 continue;
             }
             let sequence = &self.sequences[index];
-            batch.push(BatchRow {
-                seq: sequence.id,
-                token_id: sequence.token_at(sequence.filled_tokens),
-                position: sequence.filled_tokens as u32,
-                slot: sequence.slot(),
-            });
+            batch.push(sequence.row());
             decode_at.push(index);
         }
     }
@@ -350,12 +367,7 @@ impl<M: BatchModel> Scheduler<M> {
                 break;
             }
             let sequence = &self.sequences[index];
-            batch.push(BatchRow {
-                seq: sequence.id,
-                token_id: sequence.token_at(sequence.filled_tokens),
-                position: sequence.filled_tokens as u32,
-                slot: sequence.slot(),
-            });
+            batch.push(sequence.row());
             self.sequences[index].filled_tokens += 1;
             added += 1;
         }
@@ -662,6 +674,30 @@ mod tests {
             }
         }
         (tokens, reason)
+    }
+
+    struct Record {
+        rows: Vec<BatchRow>,
+    }
+
+    impl BatchModel for Record {
+        fn forward(&mut self, batch: &[BatchRow]) -> Result<Vec<Vec<f32>>, ModelError> {
+            self.rows.extend(batch.iter().cloned());
+            BySeq.forward(batch)
+        }
+    }
+
+    #[test]
+    fn a_prefill_row_carries_the_slots_already_written() {
+        let mut scheduler =
+            Scheduler::new(Record { rows: Vec::new() }, limits()).expect("scheduler");
+        let _client = scheduler.submit(request(vec![1, 2]));
+        scheduler.tick();
+        let rows = &scheduler.model.rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].history, vec![rows[0].slot]);
+        assert_eq!(rows[1].history, vec![rows[0].slot, rows[1].slot]);
+        assert_eq!(rows[1].slot, rows[0].slot + 1);
     }
 
     #[test]
