@@ -18,8 +18,8 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::chat::{RejectedChat, accept_chat};
-use crate::complete::{CompleteError, Completion, Loaded, complete, complete_with};
-use crate::generate::Model;
+use crate::complete::{CompleteError, Completion, Loaded, prompt_ids};
+use crate::scheduler::{BatchModel, Client, Event, Hub, Limits, Request as SchedRequest};
 
 use crate::load::StartupError;
 
@@ -49,17 +49,18 @@ struct AppState {
 
 struct Engine {
     loaded: Loaded,
-    model: Mutex<Box<dyn Model + Send>>,
+    hub: Hub,
 }
 
 struct Gate {
     capacity: usize,
+    max_seqs: usize,
     inner: Mutex<GateInner>,
     notify: Notify,
 }
 
 struct GateInner {
-    running: bool,
+    running: usize,
     waiting: usize,
 }
 
@@ -70,17 +71,18 @@ struct Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let mut gate = self.gate.inner.lock().expect("admission lock");
-        gate.running = false;
+        gate.running = gate.running.saturating_sub(1);
         self.gate.notify.notify_one();
     }
 }
 
 impl Gate {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, max_seqs: usize) -> Self {
         Self {
             capacity,
+            max_seqs,
             inner: Mutex::new(GateInner {
-                running: false,
+                running: 0,
                 waiting: 0,
             }),
             notify: Notify::new(),
@@ -91,8 +93,8 @@ impl Gate {
         loop {
             {
                 let mut gate = self.inner.lock().expect("admission lock");
-                if !gate.running {
-                    gate.running = true;
+                if gate.running < self.max_seqs {
+                    gate.running += 1;
                     return Ok(Running {
                         gate: Arc::clone(self),
                     });
@@ -242,9 +244,10 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
             code: "internal",
         });
     };
-    if let Err(error) = crate::complete::fits(&engine.loaded, &chat) {
-        return completion_error(error);
-    }
+    let (prompt, prompt_tokens) = match prompt_ids(&engine.loaded, &chat) {
+        Ok(prepared) => prepared,
+        Err(error) => return completion_error(error),
+    };
     let running = match state.gate.enter().await {
         Ok(running) => running,
         Err(()) => {
@@ -256,13 +259,55 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
         }
     };
     let stream = chat.stream;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let id = format!("chatcmpl-{}", state.ids.fetch_add(1, Ordering::Relaxed));
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
+    let room = engine.loaded.working_context.saturating_sub(prompt_tokens);
+    let max_new = chat.max_tokens.min(room);
+    if max_new == 0 {
+        drop(running);
+        return Json(completion_body(
+            &id,
+            created,
+            &state.model_name,
+            &Completion {
+                pieces: Vec::new(),
+                finish_reason: "length",
+                prompt_tokens,
+                completion_tokens: 0,
+            },
+        ))
+        .into_response();
+    }
+    let submit_engine = Arc::clone(&engine);
+    let request = SchedRequest {
+        prompt,
+        max_new_tokens: max_new,
+        eos_id: engine.loaded.eos_id,
+        temperature: chat.temperature,
+        top_p: chat.top_p,
+        top_k: chat.top_k,
+        frequency_penalty: chat.frequency_penalty,
+        presence_penalty: chat.presence_penalty,
+        stop: chat.stop.clone(),
+        seed: chat.seed.unwrap_or_else(os_seed),
+    };
+    let Some(client) = tokio::task::spawn_blocking(move || submit_engine.hub.submit(request))
+        .await
+        .ok()
+        .flatten()
+    else {
+        drop(running);
+        return rejected(RejectedChat {
+            status: 500,
+            message: "generation failed",
+            code: "internal",
+        });
+    };
+    let cancelled = Arc::clone(&client.cancel);
+    let cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     if stream {
         return live_chat(
             StreamHead {
@@ -271,7 +316,7 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
                 model: state.model_name.clone(),
             },
             engine,
-            chat,
+            client,
             running,
             cancelled,
             cancel_on_drop,
@@ -279,8 +324,8 @@ async fn chat(State(state): State<AppState>, request: Request) -> Response {
         .await;
     }
     let scored = tokio::task::spawn_blocking(move || {
-        let mut model = engine.model.lock().expect("model lock");
-        let result = complete(&mut **model, &engine.loaded, &chat, &cancelled);
+        let _engine = engine;
+        let result = collect_client(&client);
         drop(running);
         result
     })
@@ -321,29 +366,49 @@ struct StreamHead {
 async fn live_chat(
     head: StreamHead,
     engine: Arc<Engine>,
-    chat: crate::chat::AcceptedChat,
+    client: Client,
     running: Running,
     cancelled: Arc<AtomicBool>,
     cancel_on_drop: CancelOnDrop,
 ) -> Response {
     let (tx, mut rx) = mpsc::channel::<StreamMsg>(32);
     let emit_cancel = Arc::clone(&cancelled);
-    let worker_cancel = Arc::clone(&cancelled);
     tokio::task::spawn_blocking(move || {
-        let mut model = engine.model.lock().expect("model lock");
-        let result = complete_with(
-            &mut **model,
-            &engine.loaded,
-            &chat,
-            &worker_cancel,
-            |piece| send_stream(&tx, StreamMsg::Piece(piece.to_string()), &emit_cancel),
-        );
+        let _engine = engine;
+        let mut pieces = Vec::new();
+        let mut end = None;
+        loop {
+            match client.events.recv() {
+                Ok(Event::Piece(piece)) => {
+                    pieces.push(piece.clone());
+                    if !send_stream(&tx, StreamMsg::Piece(piece), &emit_cancel) {
+                        break;
+                    }
+                }
+                Ok(Event::Token(_)) => {}
+                Ok(Event::Finished {
+                    reason,
+                    prompt_tokens,
+                    completion_tokens,
+                }) => {
+                    end = Some(Completion {
+                        pieces,
+                        finish_reason: reason,
+                        prompt_tokens,
+                        completion_tokens,
+                    });
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
         drop(running);
-        let message = match result {
-            Ok(completion) => StreamMsg::End(completion),
-            Err(error) => StreamMsg::Fail(error),
-        };
-        let _ = tx.blocking_send(message);
+        if let Some(completion) = end {
+            let _ = tx.blocking_send(StreamMsg::End(completion));
+        } else {
+            emit_cancel.store(true, Ordering::Relaxed);
+            let _ = tx.blocking_send(StreamMsg::Fail(CompleteError::Generate));
+        }
     });
     match rx.recv().await {
         Some(StreamMsg::Piece(piece)) => {
@@ -364,6 +429,34 @@ async fn live_chat(
                 message: "generation failed",
                 code: "internal",
             })
+        }
+    }
+}
+
+fn os_seed() -> u64 {
+    use rand::Rng;
+    rand::rng().random()
+}
+
+fn collect_client(client: &Client) -> Result<Completion, CompleteError> {
+    let mut pieces = Vec::new();
+    loop {
+        match client.events.recv() {
+            Ok(Event::Piece(piece)) => pieces.push(piece),
+            Ok(Event::Token(_)) => {}
+            Ok(Event::Finished {
+                reason,
+                prompt_tokens,
+                completion_tokens,
+            }) => {
+                return Ok(Completion {
+                    pieces,
+                    finish_reason: reason,
+                    prompt_tokens,
+                    completion_tokens,
+                });
+            }
+            Err(_) => return Err(CompleteError::Generate),
         }
     }
 }
@@ -754,28 +847,45 @@ fn routes(state: AppState) -> Router {
 
 /// Routes for a loaded name before a model is attached. A valid chat is not scored.
 pub fn serve_router(model_name: &str) -> Router {
-    routes(named_state(model_name, None, None, 1024 * 1024, 64))
+    routes(named_state(model_name, None, None, 1024 * 1024, 64, 1))
 }
 
 /// Routes that score `model` for one client at a time.
 pub fn serve_attached(
     model_name: &str,
     loaded: Loaded,
-    model: Box<dyn Model + Send>,
+    model: Box<dyn BatchModel + Send>,
     api_key: Option<String>,
     max_body_bytes: usize,
     queue_capacity: usize,
 ) -> Router {
     routes(named_state(
         model_name,
-        Some(Arc::new(Engine {
-            loaded,
-            model: Mutex::new(model),
-        })),
+        attach_engine(loaded, model, 1).map(Arc::new),
         api_key,
         max_body_bytes,
         queue_capacity,
+        1,
     ))
+}
+
+fn attach_engine(
+    loaded: Loaded,
+    model: Box<dyn BatchModel + Send>,
+    max_seqs: usize,
+) -> Option<Engine> {
+    let vocab = loaded.vocab.clone();
+    let hub = Hub::start(
+        model,
+        Limits {
+            pool_blocks: 256,
+            max_seqs,
+            max_batch_tokens: 256,
+            prefill_chunk: 128,
+        },
+        vocab,
+    )?;
+    Some(Engine { loaded, hub })
 }
 
 fn named_state(
@@ -784,13 +894,14 @@ fn named_state(
     api_key: Option<String>,
     max_body_bytes: usize,
     queue_capacity: usize,
+    max_seqs: usize,
 ) -> AppState {
     AppState {
         model_name: model_name.to_string(),
         engine,
         api_key,
         max_body_bytes,
-        gate: Arc::new(Gate::new(queue_capacity)),
+        gate: Arc::new(Gate::new(queue_capacity, max_seqs)),
         ids: Arc::new(AtomicU64::new(1)),
     }
 }
@@ -821,10 +932,12 @@ pub fn serve_addr(host: &str, port: u16) -> Result<SocketAddr, StartupError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Engine, Loaded, bind_listener, health_router, named_state, routes, serve_addr, serve_router,
+        Loaded, attach_engine, bind_listener, health_router, named_state, routes, serve_addr,
+        serve_router,
     };
-    use crate::generate::{Model, ModelError, TokenRow};
+    use crate::generate::ModelError;
     use crate::load::StartupError;
+    use crate::scheduler::{BatchModel, BatchRow};
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
@@ -1097,8 +1210,8 @@ mod tests {
         hold_from: usize,
     }
 
-    impl Model for Script {
-        fn forward(&mut self, batch: &[TokenRow]) -> Result<Vec<Vec<f32>>, ModelError> {
+    impl BatchModel for Script {
+        fn forward(&mut self, batch: &[BatchRow]) -> Result<Vec<Vec<f32>>, ModelError> {
             if let Some(hold) = &self.hold
                 && self.cursor >= self.hold_from
             {
@@ -1159,8 +1272,8 @@ mod tests {
         body_limit: usize,
         model: Script,
     ) -> axum::Router {
-        let engine = Engine {
-            loaded: Loaded {
+        let engine = attach_engine(
+            Loaded {
                 vocab: chat_vocab(),
                 eos_id: 7,
                 add_bos: false,
@@ -1168,14 +1281,17 @@ mod tests {
                 working_context: context,
                 template: None,
             },
-            model: std::sync::Mutex::new(Box::new(model)),
-        };
+            Box::new(model),
+            1,
+        )
+        .expect("engine");
         routes(named_state(
             "tiny",
             Some(Arc::new(engine)),
             key.map(str::to_string),
             body_limit,
             queue,
+            1,
         ))
     }
 
@@ -1501,5 +1617,74 @@ mod tests {
         seen.extend_from_slice(&rest);
         let text = String::from_utf8(seen).unwrap();
         assert!(text.contains("data: [DONE]\n\n"));
+    }
+
+    struct BySeq {
+        seen: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl crate::scheduler::BatchModel for BySeq {
+        fn forward(
+            &mut self,
+            batch: &[crate::scheduler::BatchRow],
+        ) -> Result<Vec<Vec<f32>>, ModelError> {
+            self.seen
+                .lock()
+                .expect("seen")
+                .extend(batch.iter().map(|row| row.seq));
+            Ok(batch
+                .iter()
+                .map(|row| {
+                    let winner = if row.position < 9 { 6 } else { 7 };
+                    let mut logits = vec![0.0; 8];
+                    logits[winner] = 1.0;
+                    logits
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn two_chats_at_once_each_return_their_own_reply() {
+        let model = BySeq {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let engine = attach_engine(
+            Loaded {
+                vocab: chat_vocab(),
+                eos_id: 7,
+                add_bos: false,
+                bos_id: 0,
+                working_context: 64,
+                template: None,
+            },
+            Box::new(model),
+            8,
+        )
+        .expect("engine");
+        let app = routes(named_state(
+            "tiny",
+            Some(Arc::new(engine)),
+            None,
+            1024 * 1024,
+            64,
+            8,
+        ));
+        let body =
+            r#"{"model":"tiny","messages":[{"role":"user","content":"hi"}],"temperature":0}"#;
+        let first = app.clone();
+        let second = app.clone();
+        let left = tokio::spawn(async move { first.oneshot(chat_request(body)).await.unwrap() });
+        let right = tokio::spawn(async move { second.oneshot(chat_request(body)).await.unwrap() });
+        let left = left.await.unwrap();
+        let right = right.await.unwrap();
+        assert_eq!(left.status(), 200);
+        assert_eq!(right.status(), 200);
+        let left: serde_json::Value =
+            serde_json::from_slice(&left.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let right: serde_json::Value =
+            serde_json::from_slice(&right.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(left["choices"][0]["message"]["content"], "yo");
+        assert_eq!(right["choices"][0]["message"]["content"], "yo");
     }
 }

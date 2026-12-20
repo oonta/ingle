@@ -1,11 +1,18 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{self, Receiver, SyncSender, sync_channel};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
+use rand::SeedableRng;
+use rand_chacha::ChaCha20Rng;
+
+use crate::encode::decode_tokens;
 use crate::generate::ModelError;
 use crate::kv::{BLOCK_SIZE, BlockId, Pool};
-use crate::sample::greedy_token;
+use crate::sample::{SampleParams, greedy_token, sample_token};
+use crate::stop::StopHold;
 
 /// One row the scheduler asks the model to score.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +26,12 @@ pub struct BatchRow {
 /// Scores a mixed batch and returns one logit row per input row.
 pub trait BatchModel {
     fn forward(&mut self, batch: &[BatchRow]) -> Result<Vec<Vec<f32>>, ModelError>;
+}
+
+impl<M: BatchModel + ?Sized> BatchModel for Box<M> {
+    fn forward(&mut self, batch: &[BatchRow]) -> Result<Vec<Vec<f32>>, ModelError> {
+        (**self).forward(batch)
+    }
 }
 
 /// Limits that bound one tick.
@@ -37,6 +50,11 @@ pub struct Request {
     pub max_new_tokens: u32,
     pub eos_id: u32,
     pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: Option<u32>,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+    pub stop: Vec<String>,
     pub seed: u64,
 }
 
@@ -44,7 +62,12 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Token(u32),
-    Finished { reason: &'static str },
+    Piece(String),
+    Finished {
+        reason: &'static str,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    },
 }
 
 /// One admitted client. The HTTP task sets `cancel` on disconnect.
@@ -71,11 +94,27 @@ struct Sequence {
     state: State,
     max_new_tokens: u32,
     eos_id: u32,
+    temperature: f32,
+    top_p: f32,
+    top_k: Option<u32>,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+    stop: Vec<String>,
+    rng: ChaCha20Rng,
+    hold: StopHold,
     logits: Option<Vec<f32>>,
     pending_finish: Option<&'static str>,
     preempt_locked: bool,
     cancel: Arc<AtomicBool>,
-    tx: SyncSender<Event>,
+    tx: Option<SyncSender<Event>>,
+}
+
+impl Sequence {
+    fn emit(&self, event: Event) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(event);
+        }
+    }
 }
 
 impl Sequence {
@@ -113,10 +152,15 @@ pub struct Scheduler<M> {
     waiting: VecDeque<usize>,
     next_id: u64,
     preemptions: u64,
+    vocab: Vec<String>,
 }
 
 impl<M: BatchModel> Scheduler<M> {
     pub fn new(model: M, limits: Limits) -> Option<Self> {
+        Self::with_vocab(model, limits, Vec::new())
+    }
+
+    pub fn with_vocab(model: M, limits: Limits, vocab: Vec<String>) -> Option<Self> {
         let pool = Pool::new(limits.pool_blocks)?;
         Some(Self {
             model,
@@ -126,6 +170,7 @@ impl<M: BatchModel> Scheduler<M> {
             waiting: VecDeque::new(),
             next_id: 1,
             preemptions: 0,
+            vocab,
         })
     }
 
@@ -142,11 +187,19 @@ impl<M: BatchModel> Scheduler<M> {
             state: State::Waiting,
             max_new_tokens: request.max_new_tokens,
             eos_id: request.eos_id,
+            temperature: request.temperature,
+            top_p: request.top_p,
+            top_k: request.top_k,
+            frequency_penalty: request.frequency_penalty,
+            presence_penalty: request.presence_penalty,
+            stop: request.stop,
+            rng: ChaCha20Rng::seed_from_u64(request.seed),
+            hold: StopHold::default(),
             logits: None,
             pending_finish: None,
             preempt_locked: false,
             cancel: Arc::clone(&cancel),
-            tx,
+            tx: Some(tx),
         });
         self.next_id += 1;
         self.waiting.push_back(index);
@@ -204,7 +257,12 @@ impl<M: BatchModel> Scheduler<M> {
                 for id in sequence.block_table.drain(..) {
                     self.pool.free(id);
                 }
-                let _ = sequence.tx.send(Event::Finished { reason });
+                sequence.emit(Event::Finished {
+                    reason,
+                    prompt_tokens: sequence.prompt.len() as u32,
+                    completion_tokens: sequence.generated.len() as u32,
+                });
+                sequence.tx = None;
             }
         }
     }
@@ -222,6 +280,7 @@ impl<M: BatchModel> Scheduler<M> {
             if sequence.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 sequence.state = State::Cancelled;
                 sequence.pending_finish = None;
+                sequence.tx = None;
                 for id in sequence.block_table.drain(..) {
                     self.pool.free(id);
                 }
@@ -335,6 +394,7 @@ impl<M: BatchModel> Scheduler<M> {
     }
 
     fn emit_ready(&mut self, fresh_running: Option<usize>) {
+        let vocab = self.vocab.clone();
         for (index, sequence) in self.sequences.iter_mut().enumerate() {
             if sequence.state != State::Running || sequence.pending_finish.is_some() {
                 continue;
@@ -352,18 +412,53 @@ impl<M: BatchModel> Scheduler<M> {
             let Some(logits) = sequence.logits.as_ref() else {
                 continue;
             };
-            let Some(id) = greedy_token(logits) else {
+            let id = if sequence.temperature == 0.0 {
+                greedy_token(logits)
+            } else {
+                sample_token(
+                    logits,
+                    &sequence.generated,
+                    &mut sequence.rng,
+                    &SampleParams {
+                        temperature: sequence.temperature,
+                        top_p: sequence.top_p,
+                        top_k: sequence.top_k,
+                        frequency_penalty: sequence.frequency_penalty,
+                        presence_penalty: sequence.presence_penalty,
+                    },
+                )
+            };
+            let Some(id) = id else {
                 sequence.pending_finish = Some("stop");
                 continue;
             };
             if id == sequence.eos_id {
+                let flushed = sequence.hold.flush();
+                if !flushed.is_empty() {
+                    sequence.emit(Event::Piece(flushed));
+                }
                 sequence.pending_finish = Some("stop");
                 continue;
             }
+            let delta = token_delta(&vocab, &sequence.generated, id);
             sequence.generated.push(id);
             sequence.preempt_locked = false;
-            let _ = sequence.tx.send(Event::Token(id));
+            sequence.emit(Event::Token(id));
+            if !vocab.is_empty() {
+                let (visible, stopped) = sequence.hold.push(&delta, &sequence.stop);
+                if !visible.is_empty() {
+                    sequence.emit(Event::Piece(visible));
+                }
+                if stopped {
+                    sequence.pending_finish = Some("stop");
+                    continue;
+                }
+            }
             if sequence.generated.len() as u32 == sequence.max_new_tokens {
+                let flushed = sequence.hold.flush();
+                if !flushed.is_empty() {
+                    sequence.emit(Event::Piece(flushed));
+                }
                 sequence.pending_finish = Some("length");
             }
         }
@@ -430,6 +525,85 @@ impl<M: BatchModel> Scheduler<M> {
     }
 }
 
+fn token_delta(vocab: &[String], generated: &[u32], id: u32) -> String {
+    if vocab.is_empty() {
+        return String::new();
+    }
+    let mut ids = generated.to_vec();
+    ids.push(id);
+    let previous = decode_tokens(generated, vocab).unwrap_or_default();
+    let next = decode_tokens(&ids, vocab).unwrap_or_default();
+    next.strip_prefix(&previous)
+        .map(str::to_string)
+        .unwrap_or(next)
+}
+
+enum Inbox {
+    Submit {
+        request: Request,
+        reply: mpsc::Sender<Client>,
+    },
+    Stop,
+}
+
+/// Scheduler loop on its own thread. HTTP submits requests and reads each client channel.
+pub struct Hub {
+    inbox: mpsc::Sender<Inbox>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Hub {
+    pub fn start<M: BatchModel + Send + 'static>(
+        model: M,
+        limits: Limits,
+        vocab: Vec<String>,
+    ) -> Option<Self> {
+        let mut scheduler = Scheduler::with_vocab(model, limits, vocab)?;
+        let (inbox, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            loop {
+                match rx.recv_timeout(Duration::from_millis(1)) {
+                    Ok(Inbox::Submit { request, reply }) => {
+                        let _ = reply.send(scheduler.submit(request));
+                    }
+                    Ok(Inbox::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                while let Ok(message) = rx.try_recv() {
+                    match message {
+                        Inbox::Submit { request, reply } => {
+                            let _ = reply.send(scheduler.submit(request));
+                        }
+                        Inbox::Stop => return,
+                    }
+                }
+                if !scheduler.idle() {
+                    scheduler.tick();
+                }
+            }
+        });
+        Some(Self {
+            inbox,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn submit(&self, request: Request) -> Option<Client> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(Inbox::Submit { request, reply }).ok()?;
+        rx.recv().ok()
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        let _ = self.inbox.send(Inbox::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::Receiver;
@@ -468,6 +642,11 @@ mod tests {
             max_new_tokens: 3,
             eos_id: 7,
             temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            stop: Vec::new(),
             seed: 1,
         }
     }
@@ -478,7 +657,8 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             match event {
                 Event::Token(id) => tokens.push(id),
-                Event::Finished { reason: done } => reason = Some(done),
+                Event::Piece(_) => {}
+                Event::Finished { reason: done, .. } => reason = Some(done),
             }
         }
         (tokens, reason)
@@ -557,6 +737,11 @@ mod tests {
             max_new_tokens: 32,
             eos_id: 7,
             temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            stop: Vec::new(),
             seed: 1,
         });
         scheduler.tick();
@@ -568,6 +753,11 @@ mod tests {
             max_new_tokens: 1,
             eos_id: 7,
             temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            stop: Vec::new(),
             seed: 1,
         });
         let mut token_ticks = Vec::new();
@@ -613,6 +803,11 @@ mod tests {
             max_new_tokens: 40,
             eos_id: 7,
             temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            stop: Vec::new(),
             seed: 1,
         }
     }

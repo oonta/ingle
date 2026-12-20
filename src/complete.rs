@@ -50,10 +50,13 @@ struct Prepared {
     prompt_tokens: u32,
 }
 
-/// Render and encode the prompt. This does not run the model.
-/// Render the prompt and reject one that does not fit the working context.
-pub(crate) fn fits(loaded: &Loaded, chat: &AcceptedChat) -> Result<(), CompleteError> {
-    prepare(loaded, chat).map(|_| ())
+/// Prompt token ids and their count, after the working-context check.
+pub(crate) fn prompt_ids(
+    loaded: &Loaded,
+    chat: &AcceptedChat,
+) -> Result<(Vec<u32>, u32), CompleteError> {
+    let prepared = prepare(loaded, chat)?;
+    Ok((prepared.ids, prepared.prompt_tokens))
 }
 
 fn prepare(loaded: &Loaded, chat: &AcceptedChat) -> Result<Prepared, CompleteError> {

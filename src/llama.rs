@@ -3,6 +3,7 @@ use candle_transformers::models::quantized_llama::ModelWeights;
 
 use crate::generate::{Model, ModelError, TokenRow};
 use crate::load::{ModelCard, StartupError, card_from, classify_gguf_error, read_gguf};
+use crate::scheduler::{BatchModel, BatchRow};
 use std::path::Path;
 
 /// One resident llama model. Its cache is the single sequence `generate` scores.
@@ -37,6 +38,19 @@ pub fn load_llama(path: &Path, max_context: u32) -> Result<(ModelCard, LlamaMode
     let weights = ModelWeights::from_gguf(content, &mut file, &device)
         .map_err(|error| classify_gguf_error(path, &error))?;
     Ok((card, LlamaModel { weights, device }))
+}
+
+impl BatchModel for LlamaModel {
+    fn forward(&mut self, batch: &[BatchRow]) -> Result<Vec<Vec<f32>>, ModelError> {
+        let rows: Vec<TokenRow> = batch
+            .iter()
+            .map(|row| TokenRow {
+                token_id: row.token_id,
+                position: row.position,
+            })
+            .collect();
+        Model::forward(self, &rows)
+    }
 }
 
 fn logit_row(mut logits: Tensor) -> candle_core::Result<Vec<f32>> {
